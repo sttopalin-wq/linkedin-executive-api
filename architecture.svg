@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="700" viewBox="0 0 1120 700" role="img" aria-labelledby="title desc">
+  <title id="title">Архитектура LinkedIn Executive Directory API</title>
+  <desc id="desc">Клиент вызывает защищенный FastAPI сервис. Сервис читает и пишет кэш Redis и обращается к HarvestAPI: поиск компании, поиск руководителей, обогащение профилей.</desc>
+  <defs>
+    <style>
+      .bg { fill: #f5f7fb; }
+      .box { fill: #ffffff; stroke: #64748b; stroke-width: 2; rx: 16; }
+      .primary { fill: #e8f1ff; stroke: #2563eb; stroke-width: 2.5; rx: 16; }
+      .cache { fill: #fff4d6; stroke: #d97706; stroke-width: 2.5; rx: 16; }
+      .provider { fill: #e8f8f1; stroke: #15803d; stroke-width: 2.5; rx: 16; }
+      .label { font: 700 20px system-ui, sans-serif; fill: #172033; text-anchor: middle; }
+      .small { font: 15px system-ui, sans-serif; fill: #344054; text-anchor: middle; }
+      .arrow { stroke: #475569; stroke-width: 2.5; fill: none; marker-end: url(#arrow); }
+      .dash { stroke-dasharray: 7 6; }
+      .note { font: 14px system-ui, sans-serif; fill: #475569; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
+    </marker>
+  </defs>
+  <rect class="bg" width="1120" height="700"/>
+  <text x="560" y="46" class="label" style="font-size:25px">LinkedIn Executive Directory API</text>
+  <text x="560" y="74" class="small">Схема поиска, фильтрации, обогащения и кэширования</text>
+
+  <rect class="box" x="55" y="265" width="220" height="120"/>
+  <text x="165" y="305" class="label">Клиент</text>
+  <text x="165" y="335" class="small">GET /api/v1/employees</text>
+  <text x="165" y="360" class="small">X-API-Key</text>
+
+  <rect class="primary" x="355" y="235" width="300" height="180"/>
+  <text x="505" y="278" class="label">FastAPI сервис</text>
+  <text x="505" y="310" class="small">Авторизация и валидация</text>
+  <text x="505" y="337" class="small">Поиск и фильтрация лидеров</text>
+  <text x="505" y="364" class="small">Semaphore(5) · retries · JSON logs</text>
+  <text x="505" y="391" class="small">TTL-кэш: 14 дней</text>
+
+  <rect class="cache" x="805" y="130" width="245" height="120"/>
+  <text x="927" y="172" class="label">Redis</text>
+  <text x="927" y="202" class="small">Ключ компании + limit</text>
+  <text x="927" y="225" class="small">find_email, TTL 1209600s</text>
+
+  <rect class="provider" x="805" y="390" width="245" height="190"/>
+  <text x="927" y="431" class="label">HarvestAPI</text>
+  <text x="927" y="466" class="small">/linkedin/company-search</text>
+  <text x="927" y="493" class="small">/linkedin/lead-search</text>
+  <text x="927" y="520" class="small">/linkedin/profile</text>
+  <text x="927" y="551" class="small">X-API-Key от провайдера</text>
+
+  <path class="arrow" d="M275 325 H355"/>
+  <text x="315" y="309" class="small">запрос</text>
+  <path class="arrow" d="M355 360 H275"/>
+  <text x="315" y="385" class="small">JSON</text>
+
+  <path class="arrow" d="M655 275 C715 275 728 190 805 190"/>
+  <text x="727" y="250" class="small">чтение / запись</text>
+  <path class="arrow" d="M805 225 C735 225 720 315 655 315"/>
+  <text x="730" y="300" class="small">cache hit</text>
+
+  <path class="arrow" d="M655 355 H805"/>
+  <text x="730" y="340" class="small">поиск / профили</text>
+  <path class="arrow" d="M805 405 H655"/>
+  <text x="730" y="430" class="small">результаты</text>
+
+  <rect x="55" y="500" width="600" height="95" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="78" y="531" class="note">Безопасность: ключ сервиса проверяется отдельно от ключа HarvestAPI.</text>
+  <text x="78" y="558" class="note">/health открыт и проверяет Redis; API поиска требует авторизацию.</text>
+  <text x="78" y="582" class="note">Redis недоступен: поиск продолжает работу без кэширования.</text>
+
+  <text x="805" y="632" class="note">Параллельность ограничена на процесс; учитывайте суммарный лимит аккаунта.</text>
+</svg>
