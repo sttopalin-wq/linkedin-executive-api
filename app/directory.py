@@ -276,6 +276,7 @@ async def search_employees(
     variants = company_variants(normalized_company)
     found_company, company_linkedin_url = await _company_match(normalized_company, variants, harvest)
     matched_query_names = list(dict.fromkeys([*variants, found_company]))
+    partial = False
     employees: list[Employee] = []
     seen_profiles: set[str] = set()
 
@@ -313,12 +314,21 @@ async def search_employees(
             return_exceptions=True,
         )
         enriched: list[Employee] = []
-        for result in results:
+        failures: list[BaseException] = []
+        for employee, result in zip(employees, results):
             if isinstance(result, BaseException):
-                if isinstance(result, HarvestAPIError):
-                    raise result
-                raise HarvestAPIError(502, "HarvestAPI profile enrichment failed.") from result
-            enriched.append(result)
+                failures.append(result)
+                enriched.append(employee)
+            else:
+                enriched.append(result)
+        if failures:
+            if len(failures) == len(results):
+                first = failures[0]
+                if isinstance(first, HarvestAPIError):
+                    raise first
+                raise HarvestAPIError(502, "HarvestAPI profile enrichment failed.") from first
+            partial = True
+            logger.warning("profile_enrichment_partial", failed=len(failures), total=len(results))
         employees = enriched
 
     response = EmployeesResponse(
@@ -328,7 +338,8 @@ async def search_employees(
         total_found=len(employees),
         employees=employees,
     )
-    await _write_cache(redis, key, response, settings.cache_ttl_seconds)
+    if not partial:
+        await _write_cache(redis, key, response, settings.cache_ttl_seconds)
     logger.info(
         "employee_search_completed",
         total_found=response.total_found,

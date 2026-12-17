@@ -43,7 +43,11 @@ curl -G 'http://localhost:8000/api/v1/employees' \
   --data-urlencode 'force_refresh=true'
 ```
 
-`company` обязателен, от 2 до 150 символов. `limit` по умолчанию равен 10 и ограничен диапазоном 1–50. `find_email` и `force_refresh` по умолчанию равны `false`.
+Выгрузка в CSV (для Excel): добавьте `--data-urlencode 'format=csv'` и `-o employees.csv`.
+
+При `find_email=true` сбой обогащения отдельного профиля не роняет запрос: такой сотрудник возвращается без доп. контактов, а неполный ответ не кэшируется. Если не удалось обогатить ни один профиль, возвращается ошибка.
+
+`company` обязателен, от 2 до 150 символов. `limit` по умолчанию равен 10 и ограничен диапазоном 1–50. `find_email` и `force_refresh` по умолчанию равны `false`, `format` — `json` или `csv`.
 
 Пример структуры ответа:
 
@@ -98,7 +102,7 @@ curl -G 'http://localhost:8000/api/v1/employees' \
 ```bash
 python3.12 -m venv .venv
 . .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 cp .env.example .env
 pytest -q
 uvicorn app.main:app --reload

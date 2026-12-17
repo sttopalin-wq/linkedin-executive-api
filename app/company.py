@@ -129,6 +129,18 @@ def company_url_matches(left: str | None, right: str | None) -> bool:
     return left.rstrip("/").casefold() == right.rstrip("/").casefold()
 
 
+def _loose_name_match(left: str, right: str) -> bool:
+    """Match names conservatively: equal, a sub-brand of the same length class, or very similar."""
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    short, long_ = sorted((left, right), key=len)
+    if len(short) >= 4 and short in long_ and len(short) / len(long_) >= 0.5:
+        return True
+    return SequenceMatcher(None, left, right).ratio() >= 0.85
+
+
 def position_company_matches(
     company_name: str | None,
     company_url: str | None,
@@ -143,12 +155,8 @@ def position_company_matches(
     targets = list(query_variants)
     if found_company_name:
         targets.append(found_company_name)
+    right = normalize_company_text(company_name)
     for target in targets:
-        score = _name_similarity(target, company_name)
-        if score >= 0.78:
-            return True
-        left = normalize_company_text(target)
-        right = normalize_company_text(company_name)
-        if min(len(left), len(right)) >= 3 and (left in right or right in left):
+        if _loose_name_match(normalize_company_text(target), right):
             return True
     return False

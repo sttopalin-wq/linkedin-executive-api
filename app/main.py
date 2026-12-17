@@ -1,13 +1,15 @@
+import csv
+import io
 import logging
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Annotated
+from typing import Annotated, Literal
 
 import httpx
 import structlog
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from structlog.contextvars import bind_contextvars, clear_contextvars
@@ -31,6 +33,28 @@ def _configure_logging() -> None:
         logger_factory=structlog.stdlib.LoggerFactory(),
         cache_logger_on_first_use=True,
     )
+
+
+_CSV_COLUMNS = ["full_name", "position", "linkedin_url", "location", "email", "phone", "telegram", "website"]
+
+
+def _csv_safe(value: str | None) -> str:
+    # Neutralise spreadsheet formula injection from third-party data.
+    text = value or ""
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
+def employees_to_csv(result: EmployeesResponse) -> str:
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(_CSV_COLUMNS)
+    for e in result.employees:
+        c = e.contacts
+        writer.writerow(
+            [_csv_safe(v) for v in (e.full_name, e.position, e.linkedin_url, e.location,
+                                    c.email, c.phone, c.telegram, c.website)]
+        )
+    return "\ufeff" + buffer.getvalue()
 
 
 def create_app(settings_override: Settings | None = None) -> FastAPI:
@@ -117,6 +141,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     @app.get(
         "/api/v1/employees",
         response_model=EmployeesResponse,
+        responses={200: {"content": {"text/csv": {}}}},
         tags=["employees"],
         dependencies=[Depends(require_api_key)],
     )
@@ -126,14 +151,15 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         limit: Annotated[int, Query(ge=1, le=50)] = 10,
         find_email: bool = False,
         force_refresh: bool = False,
-    ) -> EmployeesResponse:
+        format: Literal["json", "csv"] = "json",
+    ):
         normalized_company = company.strip()
         if len(normalized_company) < 2:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="company must contain at least 2 non-whitespace characters.",
             )
-        return await search_employees(
+        result = await search_employees(
             company=normalized_company,
             limit=limit,
             find_email=find_email,
@@ -142,6 +168,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             harvest=request.app.state.harvest,
             settings=request.app.state.settings,
         )
+        if format == "csv":
+            return Response(
+                content=employees_to_csv(result),
+                media_type="text/csv; charset=utf-8",
+                headers={"Content-Disposition": 'attachment; filename="employees.csv"'},
+            )
+        return result
 
     return app
 

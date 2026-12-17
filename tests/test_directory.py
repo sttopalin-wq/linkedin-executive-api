@@ -57,3 +57,27 @@ def test_contacts_contract_requires_all_keys_and_keeps_missing_values_null() -> 
     }
     with pytest.raises(ValidationError):
         Contacts(email=None, phone=None, telegram=None)  # type: ignore[call-arg]
+
+
+def test_company_match_rejects_unrelated_longer_names() -> None:
+    assert not position_company_matches(
+        company_name="Sberbank Insurance Holdings",
+        company_url=None,
+        target_company_url=None,
+        query_variants=["Sber"],
+        found_company_name="Sber",
+    )
+
+
+def test_csv_export_escapes_formulas() -> None:
+    from app.main import employees_to_csv
+    from app.schemas import Employee, EmployeesResponse
+
+    resp = EmployeesResponse(
+        company_query="x", company_found="x", cached=False, total_found=1,
+        employees=[Employee(full_name="=cmd()", position="CEO", is_current=True,
+                            linkedin_url="https://linkedin.com/in/a", location=None,
+                            contacts=Contacts(email=None, phone=None, telegram=None, website=None))],
+    )
+    out = employees_to_csv(resp)
+    assert "'=cmd()" in out and out.startswith("\ufeffful")
