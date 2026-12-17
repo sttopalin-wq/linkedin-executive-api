@@ -1,5 +1,6 @@
 import asyncio
 import re
+import uuid
 from typing import Any
 
 import structlog
@@ -142,6 +143,22 @@ def _employee_from_lead(
     )
 
 
+LEADERSHIP_SENIORITY_IDS = "130,210,220,300,310,320"
+
+
+def _has_next_page(payload: Any, page: int) -> bool:
+    pagination = payload.get("pagination") if isinstance(payload, dict) else None
+    if not isinstance(pagination, dict):
+        return True
+    has_next = pagination.get("hasNextPage")
+    if isinstance(has_next, bool):
+        return has_next
+    total_pages = pagination.get("totalPages")
+    if isinstance(total_pages, int) and total_pages > 0:
+        return page < total_pages
+    return True
+
+
 def _lead_items(payload: Any) -> list[dict[str, Any]]:
     if isinstance(payload, list):
         return [item for item in payload if isinstance(item, dict)]
@@ -189,7 +206,12 @@ def _profile_websites(value: Any) -> list[str]:
 async def _enrich_employee(employee: Employee, harvest: HarvestClient) -> Employee:
     payload = await harvest.get_json(
         "/linkedin/profile",
-        params={"url": employee.linkedin_url, "findEmail": "true"},
+        params={
+            "url": employee.linkedin_url,
+            "query": employee.linkedin_url,
+            "main": "true",
+            "findEmail": "true",
+        },
     )
     if not isinstance(payload, dict) or not isinstance(payload.get("element"), dict):
         raise HarvestAPIError(502, "HarvestAPI returned an unexpected profile response.")
@@ -280,16 +302,20 @@ async def search_employees(
     employees: list[Employee] = []
     seen_profiles: set[str] = set()
 
-    for page in (1, 2):
+    session_id = str(uuid.uuid4())
+    for page in range(1, settings.lead_max_pages + 1):
         payload = await harvest.get_json(
             "/linkedin/lead-search",
             params={
-                "currentCompany": company_linkedin_url or normalized_company,
-                "seniorityLevelIds": "120,200,210,220,300,310",
+                "currentCompanies": company_linkedin_url or normalized_company,
+                # 130 Strategic, 210 Experienced Manager, 220 Director, 300 VP, 310 CXO, 320 Owner/Partner
+                "seniorityLevelIds": LEADERSHIP_SENIORITY_IDS,
                 "page": str(page),
+                "sessionId": session_id,
             },
         )
-        for item in _lead_items(payload):
+        items = _lead_items(payload)
+        for item in items:
             employee = _employee_from_lead(
                 item,
                 matched_query_names,
@@ -305,7 +331,7 @@ async def search_employees(
             employees.append(employee)
             if len(employees) >= limit:
                 break
-        if len(employees) >= limit or page == 2:
+        if len(employees) >= limit or not items or not _has_next_page(payload, page):
             break
 
     if find_email and employees:

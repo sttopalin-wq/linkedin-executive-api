@@ -70,6 +70,9 @@ class Settings(BaseSettings):
     write_timeout_seconds: float = 10.0
     pool_timeout_seconds: float = 5.0
     redis_socket_timeout_seconds: float = 2.0
+    lead_max_pages: int = 5
+    rate_limit_per_minute: int = 60
+    job_ttl_seconds: int = 86_400
 
     @field_validator("service_api_key", "harvest_api_key")
     @classmethod
@@ -88,8 +91,22 @@ class Settings(BaseSettings):
     @field_validator("harvest_max_concurrency")
     @classmethod
     def validate_harvest_concurrency(cls, value: int) -> int:
-        if not 1 <= value <= 5:
-            raise ValueError("HARVEST_MAX_CONCURRENCY must be between 1 and 5")
+        if not 1 <= value <= 40:
+            raise ValueError("HARVEST_MAX_CONCURRENCY must be between 1 and 40")
+        return value
+
+    @field_validator("lead_max_pages")
+    @classmethod
+    def validate_lead_pages(cls, value: int) -> int:
+        if not 1 <= value <= 100:
+            raise ValueError("LEAD_MAX_PAGES must be between 1 and 100")
+        return value
+
+    @field_validator("rate_limit_per_minute")
+    @classmethod
+    def validate_rate_limit(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("RATE_LIMIT_PER_MINUTE must be zero (disabled) or positive")
         return value
 
     @field_validator("harvest_max_retries")

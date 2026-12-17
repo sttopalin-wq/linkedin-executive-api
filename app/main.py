@@ -1,6 +1,8 @@
+import asyncio
 import csv
 import io
 import logging
+import re
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -16,9 +18,13 @@ from structlog.contextvars import bind_contextvars, clear_contextvars
 
 from app.config import Settings, get_settings
 from app.directory import search_employees
+from app.jobs import load_job, run_job, save_job
 from app.harvest import HarvestAPIError, HarvestClient
 from app.schemas import EmployeesResponse
+from app.ratelimit import SlidingWindowLimiter, enforce_rate_limit
 from app.security import require_api_key
+
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 def _configure_logging() -> None:
@@ -57,6 +63,24 @@ def employees_to_csv(result: EmployeesResponse) -> str:
     return "\ufeff" + buffer.getvalue()
 
 
+def _clean_company(company: str) -> str:
+    cleaned = company.strip()
+    if len(cleaned) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="company must contain at least 2 non-whitespace characters.",
+        )
+    return cleaned
+
+
+def _csv_response(result: EmployeesResponse) -> Response:
+    return Response(
+        content=employees_to_csv(result),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="employees.csv"'},
+    )
+
+
 def create_app(settings_override: Settings | None = None) -> FastAPI:
     _configure_logging()
     settings = settings_override or get_settings()
@@ -91,9 +115,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         )
         app.state.redis = redis_client
         app.state.harvest = HarvestClient(http_client, settings)
+        app.state.job_tasks = set()
         try:
             yield
         finally:
+            for task in list(app.state.job_tasks):
+                task.cancel()
             await http_client.aclose()
             await redis_client.aclose()
 
@@ -104,10 +131,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.settings = settings
+    app.state.limiter = SlidingWindowLimiter()
 
     @app.middleware("http")
     async def request_id_middleware(request: Request, call_next):
-        request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+        request_id = request.headers.get("X-Request-ID", "")
+        if not _REQUEST_ID_RE.fullmatch(request_id):
+            request_id = str(uuid.uuid4())
         bind_contextvars(request_id=request_id)
         try:
             response = await call_next(request)
@@ -143,7 +173,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         response_model=EmployeesResponse,
         responses={200: {"content": {"text/csv": {}}}},
         tags=["employees"],
-        dependencies=[Depends(require_api_key)],
+        dependencies=[Depends(require_api_key), Depends(enforce_rate_limit)],
     )
     async def get_employees(
         request: Request,
@@ -153,12 +183,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         force_refresh: bool = False,
         format: Literal["json", "csv"] = "json",
     ):
-        normalized_company = company.strip()
-        if len(normalized_company) < 2:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="company must contain at least 2 non-whitespace characters.",
-            )
+        normalized_company = _clean_company(company)
         result = await search_employees(
             company=normalized_company,
             limit=limit,
@@ -169,12 +194,83 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             settings=request.app.state.settings,
         )
         if format == "csv":
-            return Response(
-                content=employees_to_csv(result),
-                media_type="text/csv; charset=utf-8",
-                headers={"Content-Disposition": 'attachment; filename="employees.csv"'},
-            )
+            return _csv_response(result)
         return result
+
+    @app.post(
+        "/api/v1/jobs",
+        status_code=status.HTTP_202_ACCEPTED,
+        tags=["jobs"],
+        dependencies=[Depends(require_api_key), Depends(enforce_rate_limit)],
+    )
+    async def create_job(
+        request: Request,
+        company: Annotated[str, Query(min_length=2, max_length=150)],
+        limit: Annotated[int, Query(ge=1, le=50)] = 10,
+        find_email: bool = False,
+        force_refresh: bool = False,
+    ) -> JSONResponse:
+        """Start a search in the background; poll GET /api/v1/jobs/{job_id} for the result."""
+        normalized_company = _clean_company(company)
+        job_id = str(uuid.uuid4())
+        try:
+            await save_job(
+                request.app.state.redis,
+                job_id,
+                {"job_id": job_id, "status": "queued", "result": None, "error": None},
+                settings.job_ttl_seconds,
+            )
+        except (RedisError, OSError, TimeoutError):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Job storage (Redis) is unavailable.",
+            )
+        task = asyncio.create_task(
+            run_job(
+                job_id,
+                company=normalized_company,
+                limit=limit,
+                find_email=find_email,
+                force_refresh=force_refresh,
+                redis=request.app.state.redis,
+                harvest=request.app.state.harvest,
+                settings=settings,
+            )
+        )
+        request.app.state.job_tasks.add(task)
+        task.add_done_callback(request.app.state.job_tasks.discard)
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={"job_id": job_id, "status": "queued", "status_url": f"/api/v1/jobs/{job_id}"},
+        )
+
+    @app.get(
+        "/api/v1/jobs/{job_id}",
+        tags=["jobs"],
+        dependencies=[Depends(require_api_key), Depends(enforce_rate_limit)],
+    )
+    async def get_job(
+        request: Request,
+        job_id: uuid.UUID,
+        format: Literal["json", "csv"] = "json",
+    ):
+        try:
+            record = await load_job(request.app.state.redis, str(job_id))
+        except (RedisError, OSError, TimeoutError):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Job storage (Redis) is unavailable.",
+            )
+        if record is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found or expired.")
+        if format == "csv":
+            if record.get("status") != "done":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Job is {record.get('status')}; CSV is available only when it is done.",
+                )
+            return _csv_response(EmployeesResponse.model_validate(record["result"]))
+        return record
 
     return app
 

@@ -77,13 +77,32 @@ curl -G 'http://localhost:8000/api/v1/employees' \
 
 Все ключи `contacts` всегда присутствуют; неизвестные значения равны `null`. `total_found` считает записи в ответе после фильтрации и ограничения `limit`, а не общее число сотрудников компании.
 
+## Фоновые задачи (для больших выборок)
+
+Синхронный запрос с `find_email=true` и большим `limit` может идти десятки секунд. Для таких случаев:
+
+```bash
+# 1. запустить, ответ 202 с job_id
+curl -X POST -H "X-API-Key: ${SERVICE_API_KEY}" \
+  'http://localhost:8000/api/v1/jobs?company=Sber&limit=50&find_email=true'
+
+# 2. опрашивать статус: queued -> running -> done | failed
+curl -H "X-API-Key: ${SERVICE_API_KEY}" 'http://localhost:8000/api/v1/jobs/<job_id>'
+
+# 3. забрать результат в CSV, когда status=done
+curl -H "X-API-Key: ${SERVICE_API_KEY}" 'http://localhost:8000/api/v1/jobs/<job_id>?format=csv' -o employees.csv
+```
+
+Задачи хранятся в Redis `JOB_TTL_SECONDS` (по умолчанию 24 часа). Задача выполняется в процессе сервиса: при перезапуске незавершённые задачи теряются (запросите заново). Нужен доступный Redis.
+
 ## Статусы и кэш
 
 - `200`: результат поиска или кэш.
 - `401`: заголовок `X-API-Key` отсутствует или неверен.
 - `422`: некорректные параметры запроса.
 - `402`: HarvestAPI сообщил о проблеме оплаты или лимита плана.
-- `429`: лимит HarvestAPI не снялся после повторных попыток.
+- `429`: лимит HarvestAPI не снялся после повторных попыток, либо превышен собственный лимит сервиса `RATE_LIMIT_PER_MINUTE` (заголовок `Retry-After`).
+- `202`/`404`/`409`: создание задачи / задача не найдена или истекла / CSV запрошен до завершения задачи.
 - `502`: ошибка/недоступность HarvestAPI или неожиданный ответ.
 - `503`: Redis недоступен для `/health`. Сам поиск продолжает работать без кэша, если Redis временно недоступен.
 
@@ -93,7 +112,7 @@ curl -G 'http://localhost:8000/api/v1/employees' \
 
 Обязательные переменные: `SERVICE_API_KEY`, `HARVEST_API_KEY`. Заполните их в локальном `.env`. Ключ HarvestAPI передаётся только исходящему сервису в заголовке `X-API-Key`; ключи не логируются.
 
-Параметры: `REDIS_URL`, `HARVEST_BASE_URL`, `CACHE_TTL_SECONDS`, `HARVEST_MAX_CONCURRENCY` (1–5), `HARVEST_MAX_RETRIES` (0–10), `RETRY_BASE_DELAY_SECONDS`, `RETRY_MAX_DELAY_SECONDS`, `CONNECT_TIMEOUT_SECONDS`, `READ_TIMEOUT_SECONDS`, `WRITE_TIMEOUT_SECONDS`, `POOL_TIMEOUT_SECONDS`, `REDIS_SOCKET_TIMEOUT_SECONDS`.
+Параметры: `REDIS_URL`, `HARVEST_BASE_URL`, `CACHE_TTL_SECONDS`, `HARVEST_MAX_CONCURRENCY` (1–40, по тарифу HarvestAPI: Free 1, Starter 5, Basic 10, Pro 20, Business 40), `LEAD_MAX_PAGES` (1–100, по умолчанию 5 страниц lead-search), `RATE_LIMIT_PER_MINUTE` (запросов в минуту с одного IP, 0 — выключено; лимит в памяти процесса), `JOB_TTL_SECONDS`, `HARVEST_MAX_RETRIES` (0–10), `RETRY_BASE_DELAY_SECONDS`, `RETRY_MAX_DELAY_SECONDS`, `CONNECT_TIMEOUT_SECONDS`, `READ_TIMEOUT_SECONDS`, `WRITE_TIMEOUT_SECONDS`, `POOL_TIMEOUT_SECONDS`, `REDIS_SOCKET_TIMEOUT_SECONDS`.
 
 Текущий лимит параллельности — не более пяти запросов HarvestAPI на один процесс. Не запускайте несколько worker-процессов или реплик с лимитом 5 на одном аккаунте Starter без общего распределённого ограничителя: лимиты процесса суммируются. Docker запускает один worker.
 
@@ -112,6 +131,12 @@ uvicorn app.main:app --reload
 
 ## Реализация интеграции
 
-Пути, параметры запросов и названия полей HarvestAPI соответствуют спецификации из запроса: `/linkedin/company-search`, `/linkedin/lead-search`, `/linkedin/profile`. Сервис читает компании из `elements` или `items`, выбирает до двух вариантов названия, проверяет текущие позиции и запрашивает вторую страницу, если после фильтрации не набран `limit`. Перед production-развёртыванием сверьте эти пути и поля с актуальным контрактом вашего аккаунта HarvestAPI.
+Контракт сверен с документацией HarvestAPI (docs.harvestapi.io): базовый URL `https://api.harvestapi.io`, заголовок `X-API-Key`, эндпоинты `/linkedin/company-search`, `/linkedin/lead-search` (фильтры `currentCompanies`, `seniorityLevelIds`, `page`, `sessionId`, постраничность по `pagination.hasNextPage`) и `/linkedin/profile` (`url`, `main=true`, `findEmail=true`). Сервис выбирает до двух вариантов названия компании, ищет руководителей (уровни 130, 210, 220, 300, 310, 320), проверяет текущие позиции и листает страницы, пока не наберёт `limit` или не кончатся результаты (не больше `LEAD_MAX_PAGES`). Очередь HarvestAPI на аккаунте — 10 запросов, поэтому параллельность ограничена `HARVEST_MAX_CONCURRENCY`.
+
+Ограничения, которые нельзя обойти на стороне сервиса:
+
+- **Телефон.** HarvestAPI не отдаёт телефоны, поле `phone` всегда `null`.
+- **Email.** LinkedIn не публикует email. Без `find_email=true` email берётся только из текста описания должности. С `find_email=true` HarvestAPI подбирает и проверяет адрес (платно, возможна пометка catch-all/risky).
+- Живой вызов с реальным ключом в этом репозитории не выполнялся (в CI ключа нет): перед продом сделайте один пробный запрос и сверьтесь с аккаунтом.
 
 Сервис обрабатывает только данные, возвращённые HarvestAPI. Перед использованием и хранением персональных контактных данных проверьте законность обработки, условия провайдера и правила доступа вашей организации. Не публикуйте ответы этого API без контроля доступа.
