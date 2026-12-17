@@ -208,7 +208,6 @@ async def _enrich_employee(employee: Employee, harvest: HarvestClient) -> Employ
         "/linkedin/profile",
         params={
             "url": employee.linkedin_url,
-            "query": employee.linkedin_url,
             "main": "true",
             "findEmail": "true",
         },
@@ -245,8 +244,12 @@ async def _company_match(
             params={"search": variant},
         )
         candidates.extend(company_search_items(payload))
+        found_name, found_url = choose_company_candidate(variants, candidates)
+        if found_name and found_url:
+            return found_name, found_url
     found_name, found_url = choose_company_candidate(variants, candidates)
     return found_name or company, found_url
+
 
 
 async def _read_cache(redis: Redis, key: str) -> EmployeesResponse | None:
