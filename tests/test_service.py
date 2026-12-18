@@ -66,8 +66,13 @@ class FakeHarvest:
         if path == "/linkedin/profile":
             if params["url"] in self.profile_fail:
                 raise HarvestAPIError(502, "boom")
-            return {"element": {"emails": [{"email": "a@acme.com", "deliverable": True, "qualityScore": 90}],
-                                "websites": ["https://acme.com"]}}
+            return {"element": {
+                "firstName": "Anna", "lastName": "Lee", "linkedinUrl": params["url"],
+                "currentPosition": [{"position": "CEO", "companyName": "Acme"}],
+                "location": {"linkedinText": "Berlin"},
+                "emails": [{"email": "old@acme.com", "deliverable": False, "qualityScore": 99},
+                           {"email": "a@acme.com", "deliverable": True, "qualityScore": 90}],
+                "websites": ["https://acme.com", "https://t.me/acme_ceo"]}}
         raise AssertionError(path)
 
 
@@ -102,7 +107,9 @@ def test_partial_enrichment_keeps_all_people_and_skips_cache() -> None:
         assert r.status_code == 200 and body["total_found"] == 2
         assert body["employees"][0]["contacts"]["email"] == "a@acme.com"
         assert body["employees"][1]["contacts"]["email"] is None
-        assert not [k for k in tc.app.state.redis.data if k.startswith("emp:")]
+        keys = tc.app.state.redis.data
+        assert "prof_enrich:https://www.linkedin.com/in/p1" in keys
+        assert "prof_enrich:https://www.linkedin.com/in/p2" not in keys  # failures are never cached
 
 
 def test_all_enrichment_failures_raise() -> None:

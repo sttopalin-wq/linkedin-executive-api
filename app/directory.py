@@ -1,7 +1,10 @@
 import asyncio
+import json
 import re
 import uuid
+from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 import structlog
 from pydantic import ValidationError
@@ -16,7 +19,7 @@ from app.company import (
 )
 from app.config import LEADERSHIP_KEYWORDS, LEADERSHIP_STOP_WORDS, Settings
 from app.harvest import HarvestAPIError, HarvestClient
-from app.schemas import Contacts, Employee, EmployeesResponse
+from app.schemas import Contacts, Employee, EmployeesResponse, ProfileEnrichment
 
 logger = structlog.get_logger(__name__)
 
@@ -203,34 +206,65 @@ def _profile_websites(value: Any) -> list[str]:
     return [item.strip() for item in value if isinstance(item, str) and item.strip()]
 
 
-async def _enrich_employee(employee: Employee, harvest: HarvestClient) -> Employee:
+def normalize_profile_url(url: str) -> str:
+    """Canonical cache identity of a LinkedIn profile URL (scheme, host, case, query, slash)."""
+    parts = [p for p in urlparse(url.strip()).path.split("/") if p]
+    slug = parts[1] if len(parts) >= 2 and parts[0].lower() == "in" else "/".join(parts)
+    return f"https://www.linkedin.com/in/{slug.casefold()}"
+
+
+def company_cache_slug(company_url: str | None, company: str) -> str:
+    if company_url:
+        match = re.search(r"/company/([^/?#]+)", company_url)
+        return match.group(1).casefold() if match else company_url.rstrip("/").casefold()
+    return company.strip().casefold()
+
+
+def _first_text(value: Any) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _profile_location(value: Any) -> str | None:
+    if isinstance(value, list):
+        value = value[0] if value else None
+    if isinstance(value, dict):
+        text = _first_text(value.get("linkedinText"))
+        if text:
+            return text
+        parsed = value.get("parsed")
+        return _first_text(parsed.get("text")) if isinstance(parsed, dict) else None
+    return None
+
+
+def _profile_enrichment(profile: dict[str, Any], requested_url: str) -> ProfileEnrichment:
+    websites = _profile_websites(profile.get("websites"))
+    names = [n for n in (_first_text(profile.get("firstName")), _first_text(profile.get("lastName"))) if n]
+    position = company = None
+    for current in _as_dict_list(profile.get("currentPosition")):
+        position = _first_text(current.get("position")) or _first_text(current.get("title"))
+        company = _first_text(current.get("companyName"))
+        if position or company:
+            break
+    return ProfileEnrichment(
+        linkedin_url=_first_text(profile.get("linkedinUrl")) or requested_url,
+        full_name=" ".join(names) or None,
+        position=position or _first_text(profile.get("headline")),
+        company=company,
+        location=_profile_location(profile.get("location")),
+        email=_email_from_profile(profile.get("emails")),
+        telegram=next((t for site in websites if (t := extract_telegram(site)) is not None), None),
+        website=websites[0] if websites else None,
+    )
+
+
+async def enrich_profile(url: str, harvest: HarvestClient) -> ProfileEnrichment:
     payload = await harvest.get_json(
         "/linkedin/profile",
-        params={
-            "url": employee.linkedin_url,
-            "query": employee.linkedin_url,
-            "main": "true",
-            "findEmail": "true",
-        },
+        params={"url": url, "query": url, "findEmail": "true"},
     )
     if not isinstance(payload, dict) or not isinstance(payload.get("element"), dict):
         raise HarvestAPIError(502, "HarvestAPI returned an unexpected profile response.")
-
-    profile = payload["element"]
-    websites = _profile_websites(profile.get("websites"))
-    selected_email = _email_from_profile(profile.get("emails"))
-    selected_telegram = next(
-        (telegram for site in websites if (telegram := extract_telegram(site)) is not None),
-        None,
-    )
-    contacts = employee.contacts.model_copy(
-        update={
-            "email": selected_email or employee.contacts.email,
-            "website": websites[0] if websites else employee.contacts.website,
-            "telegram": selected_telegram or employee.contacts.telegram,
-        }
-    )
-    return employee.model_copy(update={"contacts": contacts})
+    return _profile_enrichment(payload["element"], url)
 
 
 async def _company_match(
@@ -249,32 +283,142 @@ async def _company_match(
     return found_name or company, found_url
 
 
-async def _read_cache(redis: Redis, key: str) -> EmployeesResponse | None:
+async def _cache_get(redis: Redis, key: str) -> Any | None:
     try:
-        cached_value = await redis.get(key)
+        raw = await redis.get(key)
     except (RedisError, OSError, TimeoutError) as exc:
         logger.warning("redis_cache_read_failed", error_type=type(exc).__name__)
         return None
-    if cached_value is None:
+    if raw is None:
         return None
-    if isinstance(cached_value, bytes):
-        cached_value = cached_value.decode("utf-8", errors="replace")
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
     try:
-        return EmployeesResponse.model_validate_json(cached_value)
-    except (ValidationError, ValueError):
+        return json.loads(raw)
+    except ValueError:
         logger.warning("redis_cache_entry_invalid")
-        try:
-            await redis.delete(key)
-        except (RedisError, OSError, TimeoutError):
-            pass
         return None
 
 
-async def _write_cache(redis: Redis, key: str, response: EmployeesResponse, ttl: int) -> None:
+async def _cache_set(redis: Redis, key: str, value: Any, ttl: int) -> None:
     try:
-        await redis.set(key, response.model_dump_json(), ex=ttl)
+        await redis.set(key, json.dumps(value, ensure_ascii=False), ex=ttl)
     except (RedisError, OSError, TimeoutError) as exc:
         logger.warning("redis_cache_write_failed", error_type=type(exc).__name__)
+
+
+@dataclass
+class EnrichOutcome:
+    enrichment: ProfileEnrichment | None
+    error: str | None = None
+    error_status: int = 502
+    from_cache: bool = False
+
+
+async def resolve_enrichments(
+    urls: list[str],
+    *,
+    redis: Redis,
+    harvest: HarvestClient,
+    ttl: int,
+    force_refresh: bool = False,
+    fetch_missing: bool = True,
+) -> dict[str, EnrichOutcome]:
+    """Layer 3: prof_enrich:{url}. Paid calls only for profiles missing from the cache.
+
+    Failed profiles are reported per URL and never cached. With fetch_missing=False only
+    already-cached results are returned (free).
+    """
+    unique: dict[str, str] = {}
+    for url in urls:
+        unique.setdefault(normalize_profile_url(url), url)
+
+    outcomes: dict[str, EnrichOutcome] = {}
+    to_fetch: list[tuple[str, str]] = []
+    for norm, url in unique.items():
+        if not force_refresh:
+            raw = await _cache_get(redis, f"prof_enrich:{norm}")
+            if raw is not None:
+                try:
+                    outcomes[norm] = EnrichOutcome(ProfileEnrichment.model_validate(raw), from_cache=True)
+                    continue
+                except ValidationError:
+                    logger.warning("redis_cache_entry_invalid")
+        if fetch_missing:
+            to_fetch.append((norm, url))
+
+    if to_fetch:
+        results = await asyncio.gather(
+            *(enrich_profile(url, harvest) for _, url in to_fetch),
+            return_exceptions=True,
+        )
+        for (norm, _), result in zip(to_fetch, results):
+            if isinstance(result, HarvestAPIError):
+                outcomes[norm] = EnrichOutcome(None, error=result.detail, error_status=result.http_status)
+            elif isinstance(result, BaseException):
+                logger.warning("profile_enrichment_failed", error_type=type(result).__name__)
+                outcomes[norm] = EnrichOutcome(None, error="Profile enrichment failed.")
+            else:
+                outcomes[norm] = EnrichOutcome(result)
+                await _cache_set(redis, f"prof_enrich:{norm}", result.model_dump(mode="json"), ttl)
+    return outcomes
+
+
+def _apply_enrichment(employee: Employee, enrichment: ProfileEnrichment) -> Employee:
+    contacts = employee.contacts.model_copy(
+        update={
+            "email": enrichment.email or employee.contacts.email,
+            "telegram": enrichment.telegram or employee.contacts.telegram,
+            "website": enrichment.website or employee.contacts.website,
+        }
+    )
+    return employee.model_copy(update={"contacts": contacts})
+
+
+async def _fetch_leads(
+    *,
+    company: str,
+    company_linkedin_url: str | None,
+    query_names: list[str],
+    found_company: str | None,
+    limit: int,
+    harvest: HarvestClient,
+    settings: Settings,
+) -> tuple[list[Employee], bool]:
+    """Paid lead-search. Returns (current leaders, exhausted)."""
+    employees: list[Employee] = []
+    seen_profiles: set[str] = set()
+    session_id = str(uuid.uuid4())
+    exhausted = False
+    for page in range(1, settings.lead_max_pages + 1):
+        payload = await harvest.get_json(
+            "/linkedin/lead-search",
+            params={
+                "currentCompanies": company_linkedin_url or company,
+                # 130 Strategic, 210 Experienced Manager, 220 Director, 300 VP, 310 CXO, 320 Owner/Partner
+                "seniorityLevelIds": LEADERSHIP_SENIORITY_IDS,
+                "page": str(page),
+                "sessionId": session_id,
+            },
+        )
+        items = _lead_items(payload)
+        for item in items:
+            employee = _employee_from_lead(item, query_names, found_company, company_linkedin_url)
+            if employee is None:
+                continue
+            profile_key = normalize_profile_url(employee.linkedin_url)
+            if profile_key in seen_profiles:
+                continue
+            seen_profiles.add(profile_key)
+            employees.append(employee)
+            if len(employees) >= limit:
+                break
+        if len(employees) >= limit:
+            break
+        if not items or not _has_next_page(payload, page):
+            exhausted = True
+            break
+    return employees, exhausted
 
 
 async def search_employees(
@@ -287,88 +431,92 @@ async def search_employees(
     harvest: HarvestClient,
     settings: Settings,
 ) -> EmployeesResponse:
+    """Three independent cache layers: comp:* -> leads:* -> prof_enrich:*.
+
+    A later call (e.g. find_email=true after find_email=false) re-uses the paid
+    company-search and lead-search results and pays only for missing profiles.
+    """
     normalized_company = company.strip()
-    key = f"emp:{normalized_company.lower()}:{limit}:{find_email}"
-    if not force_refresh:
-        cached = await _read_cache(redis, key)
-        if cached is not None:
-            logger.info("employee_search_cache_hit", limit=limit, find_email=find_email)
-            return cached.model_copy(update={"cached": True})
-
+    ttl = settings.cache_ttl_seconds
     variants = company_variants(normalized_company)
-    found_company, company_linkedin_url = await _company_match(normalized_company, variants, harvest)
-    matched_query_names = list(dict.fromkeys([*variants, found_company]))
-    partial = False
-    employees: list[Employee] = []
-    seen_profiles: set[str] = set()
+    paid_calls = False
 
-    session_id = str(uuid.uuid4())
-    for page in range(1, settings.lead_max_pages + 1):
-        payload = await harvest.get_json(
-            "/linkedin/lead-search",
-            params={
-                "currentCompanies": company_linkedin_url or normalized_company,
-                # 130 Strategic, 210 Experienced Manager, 220 Director, 300 VP, 310 CXO, 320 Owner/Partner
-                "seniorityLevelIds": LEADERSHIP_SENIORITY_IDS,
-                "page": str(page),
-                "sessionId": session_id,
-            },
+    # Layer 1: company-search
+    comp_key = f"comp:{normalized_company.casefold()}"
+    comp = None if force_refresh else await _cache_get(redis, comp_key)
+    if not (isinstance(comp, dict) and isinstance(comp.get("found_company"), str)):
+        found_name, found_url = await _company_match(normalized_company, variants, harvest)
+        paid_calls = True
+        comp = {"found_company": found_name, "company_linkedin_url": found_url, "variants": variants}
+        await _cache_set(redis, comp_key, comp, ttl)
+    found_company: str = comp["found_company"]
+    company_linkedin_url: str | None = comp.get("company_linkedin_url")
+
+    # Layer 2: lead-search (filtered current leaders, before the limit cut)
+    leads_key = f"leads:{company_cache_slug(company_linkedin_url, normalized_company)}"
+    leads: list[Employee] | None = None
+    exhausted = False
+    cached_leads = None if force_refresh else await _cache_get(redis, leads_key)
+    if isinstance(cached_leads, dict) and isinstance(cached_leads.get("employees"), list):
+        try:
+            candidate = [Employee.model_validate(e) for e in cached_leads["employees"]]
+            exhausted = bool(cached_leads.get("exhausted"))
+            if len(candidate) >= limit or exhausted:
+                leads = candidate
+        except ValidationError:
+            logger.warning("redis_cache_entry_invalid")
+    if leads is None:
+        matched_names = list(dict.fromkeys([*variants, found_company]))
+        leads, exhausted = await _fetch_leads(
+            company=normalized_company,
+            company_linkedin_url=company_linkedin_url,
+            query_names=matched_names,
+            found_company=found_company,
+            limit=limit,
+            harvest=harvest,
+            settings=settings,
         )
-        items = _lead_items(payload)
-        for item in items:
-            employee = _employee_from_lead(
-                item,
-                matched_query_names,
-                found_company,
-                company_linkedin_url,
+        paid_calls = True
+        await _cache_set(
+            redis,
+            leads_key,
+            {"employees": [e.model_dump(mode="json") for e in leads], "exhausted": exhausted},
+            ttl,
+        )
+
+    employees = leads[:limit]
+
+    # Layer 3: prof_enrich:* (free overlay of cached profiles; paid calls only if find_email)
+    if employees:
+        outcomes = await resolve_enrichments(
+            [e.linkedin_url for e in employees],
+            redis=redis,
+            harvest=harvest,
+            ttl=ttl,
+            force_refresh=force_refresh and find_email,
+            fetch_missing=find_email,
+        )
+        attempted = [o for o in outcomes.values() if not o.from_cache]
+        if attempted:
+            paid_calls = True
+        if attempted and len(attempted) == len(outcomes) and all(o.error for o in attempted):
+            raise HarvestAPIError(attempted[0].error_status, attempted[0].error or "HarvestAPI profile enrichment failed.")
+        if any(o.error for o in attempted):
+            logger.warning("profile_enrichment_partial", failed=sum(1 for o in attempted if o.error), total=len(outcomes))
+        merged: list[Employee] = []
+        for employee in employees:
+            outcome = outcomes.get(normalize_profile_url(employee.linkedin_url))
+            merged.append(
+                _apply_enrichment(employee, outcome.enrichment) if outcome and outcome.enrichment else employee
             )
-            if employee is None:
-                continue
-            profile_key = employee.linkedin_url.rstrip("/").casefold()
-            if profile_key in seen_profiles:
-                continue
-            seen_profiles.add(profile_key)
-            employees.append(employee)
-            if len(employees) >= limit:
-                break
-        if len(employees) >= limit or not items or not _has_next_page(payload, page):
-            break
-
-    if find_email and employees:
-        results = await asyncio.gather(
-            *(_enrich_employee(employee, harvest) for employee in employees),
-            return_exceptions=True,
-        )
-        enriched: list[Employee] = []
-        failures: list[BaseException] = []
-        for employee, result in zip(employees, results):
-            if isinstance(result, BaseException):
-                failures.append(result)
-                enriched.append(employee)
-            else:
-                enriched.append(result)
-        if failures:
-            if len(failures) == len(results):
-                first = failures[0]
-                if isinstance(first, HarvestAPIError):
-                    raise first
-                raise HarvestAPIError(502, "HarvestAPI profile enrichment failed.") from first
-            partial = True
-            logger.warning("profile_enrichment_partial", failed=len(failures), total=len(results))
-        employees = enriched
+        employees = merged
 
     response = EmployeesResponse(
         company_query=normalized_company,
         company_found=found_company,
-        cached=False,
+        cached=not paid_calls,
         total_found=len(employees),
         employees=employees,
     )
-    if not partial:
-        await _write_cache(redis, key, response, settings.cache_ttl_seconds)
-    logger.info(
-        "employee_search_completed",
-        total_found=response.total_found,
-        find_email=find_email,
-    )
+    logger.info("employee_search_completed", total_found=response.total_found, find_email=find_email, cached=response.cached)
     return response

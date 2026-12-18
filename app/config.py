@@ -70,6 +70,7 @@ class Settings(BaseSettings):
     write_timeout_seconds: float = 10.0
     pool_timeout_seconds: float = 5.0
     redis_socket_timeout_seconds: float = 2.0
+    default_limit: int = 5
     lead_max_pages: int = 5
     rate_limit_per_minute: int = 60
     job_ttl_seconds: int = 86_400
@@ -93,6 +94,13 @@ class Settings(BaseSettings):
     def validate_harvest_concurrency(cls, value: int) -> int:
         if not 1 <= value <= 40:
             raise ValueError("HARVEST_MAX_CONCURRENCY must be between 1 and 40")
+        return value
+
+    @field_validator("default_limit")
+    @classmethod
+    def validate_default_limit(cls, value: int) -> int:
+        if not 1 <= value <= 50:
+            raise ValueError("DEFAULT_LIMIT must be between 1 and 50")
         return value
 
     @field_validator("lead_max_pages")

@@ -17,10 +17,10 @@ from redis.exceptions import RedisError
 from structlog.contextvars import bind_contextvars, clear_contextvars
 
 from app.config import Settings, get_settings
-from app.directory import search_employees
+from app.directory import normalize_profile_url, resolve_enrichments, search_employees
 from app.jobs import load_job, run_job, save_job
 from app.harvest import HarvestAPIError, HarvestClient
-from app.schemas import EmployeesResponse
+from app.schemas import Contacts, EmployeesResponse, EnrichedEmployee, EnrichRequest, EnrichResponse
 from app.ratelimit import SlidingWindowLimiter, enforce_rate_limit
 from app.security import require_api_key
 
@@ -178,7 +178,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     async def get_employees(
         request: Request,
         company: Annotated[str, Query(min_length=2, max_length=150)],
-        limit: Annotated[int, Query(ge=1, le=50)] = 10,
+        limit: Annotated[int, Query(ge=1, le=50)] = settings.default_limit,
         find_email: bool = False,
         force_refresh: bool = False,
         format: Literal["json", "csv"] = "json",
@@ -198,6 +198,58 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         return result
 
     @app.post(
+        "/api/v1/employees/enrich",
+        response_model=EnrichResponse,
+        tags=["employees"],
+        dependencies=[Depends(require_api_key), Depends(enforce_rate_limit)],
+    )
+    async def enrich_employees(request: Request, body: EnrichRequest) -> EnrichResponse:
+        """Pay for enrichment only of the given profiles; cached profiles are free."""
+        urls = [str(u) for u in body.linkedin_urls]
+        outcomes = await resolve_enrichments(
+            urls,
+            redis=request.app.state.redis,
+            harvest=request.app.state.harvest,
+            ttl=settings.cache_ttl_seconds,
+            force_refresh=body.force_refresh,
+        )
+        items: list[EnrichedEmployee] = []
+        seen: set[str] = set()
+        for url in urls:
+            norm = normalize_profile_url(url)
+            if norm in seen:
+                continue
+            seen.add(norm)
+            outcome = outcomes[norm]
+            enr = outcome.enrichment
+            if enr is None:
+                items.append(
+                    EnrichedEmployee(
+                        full_name=None, position=None, company=None, is_current=None,
+                        linkedin_url=url, location=None,
+                        contacts=Contacts(email=None, phone=None, telegram=None, website=None),
+                        from_cache=False, error=outcome.error,
+                    )
+                )
+                continue
+            items.append(
+                EnrichedEmployee(
+                    full_name=enr.full_name, position=enr.position, company=enr.company,
+                    is_current=True if enr.position else None,
+                    linkedin_url=enr.linkedin_url, location=enr.location,
+                    contacts=Contacts(email=enr.email, phone=None, telegram=enr.telegram, website=enr.website),
+                    from_cache=outcome.from_cache, error=None,
+                )
+            )
+        ok = [i for i in items if i.error is None]
+        return EnrichResponse(
+            enriched_count=len(ok),
+            from_cache_count=sum(1 for i in ok if i.from_cache),
+            failed_count=len(items) - len(ok),
+            employees=items,
+        )
+
+    @app.post(
         "/api/v1/jobs",
         status_code=status.HTTP_202_ACCEPTED,
         tags=["jobs"],
@@ -206,7 +258,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     async def create_job(
         request: Request,
         company: Annotated[str, Query(min_length=2, max_length=150)],
-        limit: Annotated[int, Query(ge=1, le=50)] = 10,
+        limit: Annotated[int, Query(ge=1, le=50)] = settings.default_limit,
         find_email: bool = False,
         force_refresh: bool = False,
     ) -> JSONResponse:
