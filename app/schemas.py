@@ -27,3 +27,17 @@ class EmployeesResponse(StrictResponseModel):
     cached: bool
     total_found: int
     employees: list[Employee]
+
+
+class JobCreateResponse(StrictResponseModel):
+    job_id: str
+    status: str
+    status_url: str
+
+
+class JobStatusResponse(StrictResponseModel):
+    job_id: str
+    status: str
+    result: EmployeesResponse | None
+    error: str | None
+    http_status: int | None = None

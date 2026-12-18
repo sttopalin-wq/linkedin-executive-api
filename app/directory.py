@@ -16,6 +16,7 @@ from app.company import (
 )
 from app.config import LEADERSHIP_KEYWORDS, LEADERSHIP_STOP_WORDS, Settings
 from app.harvest import HarvestAPIError, HarvestClient
+from app.location import is_rf_cis_location
 from app.schemas import Contacts, Employee, EmployeesResponse
 
 logger = structlog.get_logger(__name__)
@@ -64,7 +65,9 @@ def _as_dict_list(value: Any) -> list[dict[str, Any]]:
 
 
 def _location_text(value: Any) -> str | None:
-    locations = _as_dict_list(value)
+    # HarvestAPI returns location as a single object in live payloads, while
+    # older fixtures and some endpoints wrap it in a list.
+    locations = [value] if isinstance(value, dict) else _as_dict_list(value)
     if not locations:
         return None
     text = locations[0].get("linkedinText")
@@ -170,6 +173,14 @@ def _lead_items(payload: Any) -> list[dict[str, Any]]:
     raise HarvestAPIError(502, "HarvestAPI returned an unexpected lead-search response.")
 
 
+def _quality_score(item: dict[str, Any]) -> float:
+    value = item.get("qualityScore")
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float("-inf")
+
+
 def _email_from_profile(emails: Any) -> str | None:
     if not isinstance(emails, list):
         return None
@@ -182,18 +193,18 @@ def _email_from_profile(emails: Any) -> str | None:
     ]
     if not available:
         return None
+    # Live payloads may omit `deliverable` and instead mark risky addresses via
+    # `status: "risky"` / `catchAllDomain: true` (see HarvestAPI EmailDetail).
     deliverable = [item for item in available if item.get("deliverable") is True]
     if deliverable:
-        def score(item: dict[str, Any]) -> float:
-            value = item.get("qualityScore")
-            try:
-                return float(value)
-            except (TypeError, ValueError):
-                return float("-inf")
-
-        selected = max(deliverable, key=score)
+        selected = max(deliverable, key=_quality_score)
     else:
-        selected = available[0]
+        trusted = [
+            item
+            for item in available
+            if str(item.get("status") or "").casefold() not in ("risky", "invalid", "undeliverable")
+        ]
+        selected = max(trusted or available, key=_quality_score)
     return selected["email"].strip()
 
 
@@ -204,11 +215,15 @@ def _profile_websites(value: Any) -> list[str]:
 
 
 async def _enrich_employee(employee: Employee, harvest: HarvestClient) -> Employee:
+    # HarvestAPI quirks verified live: the documented profile parameter is
+    # `query` (an undocumented `url` alias succeeds but findEmail is silently
+    # ignored), and `main=true` also suppresses email search (the response is
+    # billed as linkedinProfileShort with empty emails). Only `query` +
+    # `findEmail=true` returns the linkedinProfileWithEmail result.
     payload = await harvest.get_json(
         "/linkedin/profile",
         params={
-            "url": employee.linkedin_url,
-            "main": "true",
+            "query": employee.linkedin_url,
             "findEmail": "true",
         },
     )
@@ -244,7 +259,9 @@ async def _company_match(
             params={"search": variant},
         )
         candidates.extend(company_search_items(payload))
-        found_name, found_url = choose_company_candidate(variants, candidates)
+        # Stop early only on a near-exact hit: a loose match for the original
+        # (e.g. Cyrillic) variant must not shadow a better match for the transliteration.
+        found_name, found_url = choose_company_candidate(variants, candidates, min_score=0.95)
         if found_name and found_url:
             return found_name, found_url
     found_name, found_url = choose_company_candidate(variants, candidates)
@@ -280,6 +297,13 @@ async def _write_cache(redis: Redis, key: str, response: EmployeesResponse, ttl:
         logger.warning("redis_cache_write_failed", error_type=type(exc).__name__)
 
 
+def employee_cache_key(company: str, limit: int, find_email: bool, rf_cis_only: bool) -> str:
+    return (
+        f"emp:{company.strip().lower()}:{limit}:{str(find_email).lower()}"
+        f":rf_cis_only={str(rf_cis_only).lower()}"
+    )
+
+
 async def search_employees(
     *,
     company: str,
@@ -291,7 +315,7 @@ async def search_employees(
     settings: Settings,
 ) -> EmployeesResponse:
     normalized_company = company.strip()
-    key = f"emp:{normalized_company.lower()}:{limit}:{find_email}"
+    key = employee_cache_key(normalized_company, limit, find_email, settings.rf_cis_only)
     if not force_refresh:
         cached = await _read_cache(redis, key)
         if cached is not None:
@@ -304,6 +328,7 @@ async def search_employees(
     partial = False
     employees: list[Employee] = []
     seen_profiles: set[str] = set()
+    skipped_by_location = 0
 
     session_id = str(uuid.uuid4())
     for page in range(1, settings.lead_max_pages + 1):
@@ -326,6 +351,9 @@ async def search_employees(
                 company_linkedin_url,
             )
             if employee is None:
+                continue
+            if settings.rf_cis_only and not is_rf_cis_location(employee.location):
+                skipped_by_location += 1
                 continue
             profile_key = employee.linkedin_url.rstrip("/").casefold()
             if profile_key in seen_profiles:
@@ -373,5 +401,6 @@ async def search_employees(
         "employee_search_completed",
         total_found=response.total_found,
         find_email=find_email,
+        skipped_by_location=skipped_by_location,
     )
     return response

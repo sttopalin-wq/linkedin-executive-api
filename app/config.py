@@ -73,6 +73,15 @@ class Settings(BaseSettings):
     lead_max_pages: int = 5
     rate_limit_per_minute: int = 60
     job_ttl_seconds: int = 86_400
+    rf_cis_only: bool = True
+    default_limit: int = 5
+
+    @field_validator("default_limit")
+    @classmethod
+    def validate_default_limit(cls, value: int) -> int:
+        if not 1 <= value <= 50:
+            raise ValueError("DEFAULT_LIMIT must be between 1 and 50")
+        return value
 
     @field_validator("service_api_key", "harvest_api_key")
     @classmethod

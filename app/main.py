@@ -20,7 +20,7 @@ from app.config import Settings, get_settings
 from app.directory import search_employees
 from app.jobs import load_job, run_job, save_job
 from app.harvest import HarvestAPIError, HarvestClient
-from app.schemas import EmployeesResponse
+from app.schemas import EmployeesResponse, JobCreateResponse, JobStatusResponse
 from app.ratelimit import SlidingWindowLimiter, enforce_rate_limit
 from app.security import require_api_key
 
@@ -202,6 +202,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         status_code=status.HTTP_202_ACCEPTED,
         tags=["jobs"],
         dependencies=[Depends(require_api_key), Depends(enforce_rate_limit)],
+        response_model=JobCreateResponse,
     )
     async def create_job(
         request: Request,
@@ -248,6 +249,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         "/api/v1/jobs/{job_id}",
         tags=["jobs"],
         dependencies=[Depends(require_api_key), Depends(enforce_rate_limit)],
+        response_model=JobStatusResponse,
     )
     async def get_job(
         request: Request,

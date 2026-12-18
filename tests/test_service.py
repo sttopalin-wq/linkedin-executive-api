@@ -64,7 +64,11 @@ class FakeHarvest:
             return {"elements": self.pages[idx],
                     "pagination": {"hasNextPage": idx + 1 < len(self.pages)}}
         if path == "/linkedin/profile":
-            if params["url"] in self.profile_fail:
+            if "query" not in params or "url" in params or "main" in params:
+                raise AssertionError(
+                    f"profile must be requested by 'query' without 'main' (else findEmail is ignored): {params}"
+                )
+            if params["query"] in self.profile_fail:
                 raise HarvestAPIError(502, "boom")
             return {"element": {"emails": [{"email": "a@acme.com", "deliverable": True, "qualityScore": 90}],
                                 "websites": ["https://acme.com"]}}
@@ -125,6 +129,7 @@ def test_job_lifecycle() -> None:
         r = tc.post("/api/v1/jobs", params={"company": "Acme"}, headers=KEY)
         assert r.status_code == 202
         job_id = r.json()["job_id"]
+        assert r.json()["status_url"] == f"/api/v1/jobs/{job_id}"
         rec = None
         for _ in range(50):
             rec = tc.get(f"/api/v1/jobs/{job_id}", headers=KEY).json()
@@ -135,6 +140,17 @@ def test_job_lifecycle() -> None:
         csv_r = tc.get(f"/api/v1/jobs/{job_id}", params={"format": "csv"}, headers=KEY)
         assert "Ivan P1" in csv_r.text
         assert tc.get("/api/v1/jobs/00000000-0000-0000-0000-000000000000", headers=KEY).status_code == 404
+
+
+def test_openapi_documents_job_and_employee_response_schemas() -> None:
+    app = create_app(make_settings())
+    openapi = app.openapi()
+    create_schema = openapi["components"]["schemas"]["JobCreateResponse"]
+    status_schema = openapi["components"]["schemas"]["JobStatusResponse"]
+    employee_schema = openapi["components"]["schemas"]["EmployeesResponse"]
+    assert set(create_schema["required"]) == {"job_id", "status", "status_url"}
+    assert set(status_schema["required"]) == {"job_id", "status", "result", "error"}
+    assert "employees" in employee_schema["required"]
 
 
 def test_rate_limit_and_request_id() -> None:
@@ -179,3 +195,22 @@ def test_harvest_client_retries_then_succeeds_and_maps_errors() -> None:
     with pytest.raises(HarvestAPIError) as e:
         asyncio.run(_harvest_client(lambda r: httpx.Response(200, text="<html>")).get_json("/p", {}))
     assert e.value.http_status == 502
+
+
+def test_rf_cis_filter_drops_foreign_leads_unless_disabled() -> None:
+    spain = lead(1)
+    spain["location"] = {"linkedinText": "Spain"}
+    moscow = lead(2)
+    moscow["location"] = {"linkedinText": "Moscow, Moscow City, Russia"}
+    unknown = lead(3)
+    unknown["location"] = None
+    pages = [[spain, moscow, unknown]]
+
+    with client_with(FakeHarvest(pages)) as tc:
+        r = tc.get("/api/v1/employees", params={"company": "Acme"}, headers=KEY)
+    assert r.status_code == 200
+    assert [e["full_name"] for e in r.json()["employees"]] == ["Ivan P2", "Ivan P3"]
+
+    with client_with(FakeHarvest(pages), make_settings(rf_cis_only=False)) as tc:
+        r = tc.get("/api/v1/employees", params={"company": "Acme"}, headers=KEY)
+    assert r.json()["total_found"] == 3
