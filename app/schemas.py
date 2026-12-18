@@ -80,3 +80,17 @@ class EnrichResponse(StrictResponseModel):
     from_cache_count: int
     failed_count: int
     employees: list[EnrichedEmployee]
+
+
+class JobCreateResponse(StrictResponseModel):
+    job_id: str
+    status: str
+    status_url: str
+
+
+class JobStatusResponse(StrictResponseModel):
+    job_id: str
+    status: str
+    result: EmployeesResponse | None
+    error: str | None
+    http_status: int | None = None

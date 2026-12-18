@@ -45,7 +45,7 @@ def test_find_email_after_plain_search_reuses_company_and_leads() -> None:
         r4 = tc.get("/api/v1/employees", params={"company": "Acme", "limit": 5, "find_email": True}, headers=KEY)
         assert r4.json()["cached"] is True
         assert (count(h, "/linkedin/company-search"), count(h, "/linkedin/lead-search"), count(h, "/linkedin/profile")) == (1, 1, 5)
-        assert {"comp:acme", "leads:acme"} <= set(tc.app.state.redis.data)
+        assert {"comp:acme", "leads:acme:rf_cis"} <= set(tc.app.state.redis.data)
 
 
 def test_find_email_pays_only_for_profiles_not_yet_enriched() -> None:
@@ -121,3 +121,17 @@ def test_enrich_endpoint_cache_partial_failure_and_dedupe() -> None:
         tc.post("/api/v1/employees/enrich", json={"linkedin_urls": urls[:1], "force_refresh": True}, headers=KEY)
         assert count(h, "/linkedin/profile") == 4
         assert isinstance(tc.app.state.settings, Settings)
+
+
+def test_geo_filter_state_is_part_of_leads_cache_key() -> None:
+    foreign = lead(9)
+    foreign["location"] = [{"linkedinText": "San Francisco, United States"}]
+    pages = [[foreign, lead(1)]]
+    with client_with(FakeHarvest(pages)) as tc:
+        r = tc.get("/api/v1/employees", params={"company": "Acme", "limit": 5}, headers=KEY)
+        assert [e["full_name"] for e in r.json()["employees"]] == ["Ivan P1"]
+        assert "leads:acme:rf_cis" in tc.app.state.redis.data
+    with client_with(FakeHarvest(pages), make_settings(rf_cis_only=False)) as tc:
+        r = tc.get("/api/v1/employees", params={"company": "Acme", "limit": 5}, headers=KEY)
+        assert r.json()["total_found"] == 2
+        assert "leads:acme" in tc.app.state.redis.data

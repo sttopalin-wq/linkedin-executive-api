@@ -105,6 +105,7 @@ def _name_similarity(query: str, candidate: str) -> float:
 def choose_company_candidate(
     query_variants: list[str],
     results: list[dict[str, Any]],
+    min_score: float = 0.4,
 ) -> tuple[str | None, str | None]:
     best_name: str | None = None
     best_url: str | None = None
@@ -118,7 +119,7 @@ def choose_company_candidate(
             best_name = name
             best_url = _company_url(item)
             best_score = score
-    if best_score < 0.4:
+    if best_score < min_score:
         return None, None
     return best_name, best_url
 

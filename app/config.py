@@ -70,10 +70,11 @@ class Settings(BaseSettings):
     write_timeout_seconds: float = 10.0
     pool_timeout_seconds: float = 5.0
     redis_socket_timeout_seconds: float = 2.0
-    default_limit: int = 5
     lead_max_pages: int = 5
     rate_limit_per_minute: int = 60
     job_ttl_seconds: int = 86_400
+    rf_cis_only: bool = True
+    default_limit: int = 5
 
     @field_validator("service_api_key", "harvest_api_key")
     @classmethod

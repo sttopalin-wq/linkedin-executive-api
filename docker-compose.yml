@@ -19,7 +19,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       HARVEST_BASE_URL: https://api.harvestapi.io
       CACHE_TTL_SECONDS: "1209600"
-      HARVEST_MAX_CONCURRENCY: "5"
+      HARVEST_MAX_CONCURRENCY: "1"
     ports:
       - "8000:8000"
     depends_on:
